@@ -3,7 +3,9 @@ package com.you.transcript
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -21,6 +23,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -62,7 +65,7 @@ fun YouTranscriptApp() {
     }
 
     DisposableEffect(Unit) {
-        onDispose { recognizer?.destroy() }
+        onDispose { recognizer?.cancel(); recognizer?.destroy() }
     }
 
     MaterialTheme(colorScheme = darkColorScheme(
@@ -93,7 +96,16 @@ fun YouTranscriptApp() {
                                 FilterChip(selected = language == item, onClick = { language = item }, label = { Text(item) })
                             }
                         }
-                        Text(if (mode == "Offline") "Uses an installed on-device speech pack when available. Download Hindi/English speech packs in your phone settings if needed." else "Uses your phone's online speech recognition service; internet is required.", color = Color(0xFF9BA8C4), style = MaterialTheme.typography.bodySmall)
+                        Text(if (mode == "Offline") "Offline recognition needs a speech language pack installed on your phone." else "Online recognition uses your phone's speech service and internet.", color = Color(0xFF9BA8C4), style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(
+                            onClick = { openSpeechLanguageSettings(context) },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Download / manage speech languages")
+                        }
                     }
                 }
                 Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF171F35)), shape = RoundedCornerShape(22.dp)) {
@@ -128,10 +140,26 @@ fun YouTranscriptApp() {
                 }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
                     Icon(Icons.Default.ContentCopy, contentDescription = null); Spacer(Modifier.width(8.dp)); Text("Copy transcript")
                 }
-                Text("You Transcript • Version 1.0", color = Color(0xFF687693), style = MaterialTheme.typography.labelSmall, modifier = Modifier.align(Alignment.CenterHorizontally))
+                Text("You Transcript • Version 1.0.1", color = Color(0xFF687693), style = MaterialTheme.typography.labelSmall, modifier = Modifier.align(Alignment.CenterHorizontally))
             }
         }
     }
+}
+
+private fun openSpeechLanguageSettings(context: android.content.Context) {
+    val intents = listOf(
+        Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:com.google.android.tts")),
+        Intent(Settings.ACTION_SETTINGS)
+    )
+    for (intent in intents) {
+        try {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            return
+        } catch (_: Exception) { }
+    }
+    Toast.makeText(context, "Open Android Settings to manage Speech Services.", Toast.LENGTH_LONG).show()
 }
 
 private fun startSpeech(
@@ -142,26 +170,24 @@ private fun startSpeech(
     onRecognizer: (SpeechRecognizer) -> Unit,
     onText: (String) -> Unit,
     onStatus: (String) -> Unit,
-    onListening: (Boolean) -> Unit
+    onListening: (Boolean) -> Unit,
+    retryWithSystemService: Boolean = true
 ) {
     if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-        onStatus("No speech service found. Install or enable Speech Services by Google.")
+        onStatus("No speech recognition service found. Install or enable Speech Services by Google.")
         return
     }
 
-    // Release any previous session before creating another one.
     previous?.cancel()
     previous?.destroy()
 
+    val useOnDevice = mode == "Offline" && android.os.Build.VERSION.SDK_INT >= 31 &&
+        SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
     val sr = try {
-        if (mode == "Offline" && android.os.Build.VERSION.SDK_INT >= 31 &&
-            SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
-            SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
-        } else {
-            SpeechRecognizer.createSpeechRecognizer(context)
-        }
-    } catch (e: Exception) {
-        onStatus("Could not start speech service. Check your speech recognition app.")
+        if (useOnDevice) SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+        else SpeechRecognizer.createSpeechRecognizer(context)
+    } catch (_: Exception) {
+        onStatus("Could not start speech service. Open language settings and enable Speech Services.")
         return
     }
     onRecognizer(sr)
@@ -174,8 +200,15 @@ private fun startSpeech(
         override fun onEndOfSpeech() { onListening(false); onStatus("Processing…") }
         override fun onError(error: Int) {
             onListening(false)
+            if (error == SpeechRecognizer.ERROR_CLIENT && useOnDevice && retryWithSystemService) {
+                onStatus("Trying the phone's standard speech service…")
+                sr.cancel()
+                sr.destroy()
+                startSpeech(context, mode, language, null, onRecognizer, onText, onStatus, onListening, false)
+                return
+            }
             val message = when (error) {
-                SpeechRecognizer.ERROR_CLIENT -> "Speech service client error. Close other voice apps, then try again. If it repeats, update/enable Speech Services by Google."
+                SpeechRecognizer.ERROR_CLIENT -> "Speech service could not start. Open language settings, enable/update Speech Services by Google, then try again."
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is missing. Allow microphone access in Settings."
                 SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network problem. Check internet or choose Offline with a downloaded speech pack."
                 SpeechRecognizer.ERROR_NO_MATCH -> "No speech detected clearly. Move closer to the mic and try again."
@@ -195,10 +228,7 @@ private fun startSpeech(
         override fun onEvent(eventType: Int, params: Bundle?) {}
     })
 
-    val locale = when (language) {
-        "English" -> "en-IN"
-        else -> "hi-IN"
-    }
+    val locale = if (language == "English") "en-IN" else "hi-IN"
     val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
         putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale)
@@ -210,8 +240,8 @@ private fun startSpeech(
     try {
         sr.startListening(intent)
         onStatus("Starting microphone…")
-    } catch (e: Exception) {
+    } catch (_: Exception) {
         onListening(false)
-        onStatus("Could not start listening. Restart the app and check microphone permission.")
+        onStatus("Could not start listening. Open language settings and check microphone permission.")
     }
 }
