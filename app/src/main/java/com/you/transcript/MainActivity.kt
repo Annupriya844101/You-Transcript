@@ -50,12 +50,20 @@ fun YouTranscriptApp() {
     var status by remember { mutableStateOf("Ready to transcribe") }
     var recognizer by remember { mutableStateOf<SpeechRecognizer?>(null) }
 
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startSpeech(context, mode, language, { transcript = if (transcript.isBlank()) it else "$transcript\n$it" }, { status = it }, { listening = it }, { recognizer = it })
-        else status = "Microphone permission is required"
+    fun begin() {
+        startSpeech(context, mode, language, recognizer,
+            { recognizer = it },
+            { transcript = if (transcript.isBlank()) it else "$transcript\n$it" },
+            { status = it }, { listening = it })
     }
 
-    DisposableEffect(Unit) { onDispose { recognizer?.destroy() } }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) begin() else status = "Microphone permission denied. Allow it in Android Settings."
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { recognizer?.destroy() }
+    }
 
     MaterialTheme(colorScheme = darkColorScheme(
         primary = Color(0xFF8B7CFF), secondary = Color(0xFF42D6C5),
@@ -85,7 +93,7 @@ fun YouTranscriptApp() {
                                 FilterChip(selected = language == item, onClick = { language = item }, label = { Text(item) })
                             }
                         }
-                        Text(if (mode == "Offline") "Uses your phone's on-device speech service when supported." else "Uses the speech service available on your device; internet may be required.", color = Color(0xFF9BA8C4), style = MaterialTheme.typography.bodySmall)
+                        Text(if (mode == "Offline") "Uses an installed on-device speech pack when available. Download Hindi/English speech packs in your phone settings if needed." else "Uses your phone's online speech recognition service; internet is required.", color = Color(0xFF9BA8C4), style = MaterialTheme.typography.bodySmall)
                     }
                 }
                 Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF171F35)), shape = RoundedCornerShape(22.dp)) {
@@ -95,9 +103,12 @@ fun YouTranscriptApp() {
                         }
                         Text(status, color = Color(0xFFCAD3E8))
                         Button(onClick = {
-                            if (listening) { recognizer?.stopListening(); listening = false; status = "Stopped" }
-                            else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                                startSpeech(context, mode, language, { transcript = if (transcript.isBlank()) it else "$transcript\n$it" }, { status = it }, { listening = it }, { recognizer = it })
+                            if (listening) {
+                                recognizer?.stopListening()
+                                listening = false
+                                status = "Finishing…"
+                            } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                begin()
                             } else permission.launch(Manifest.permission.RECORD_AUDIO)
                         }, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp)) {
                             Icon(if (listening) Icons.Default.Stop else Icons.Default.Mic, contentDescription = null)
@@ -124,35 +135,83 @@ fun YouTranscriptApp() {
 }
 
 private fun startSpeech(
-    context: android.content.Context, mode: String, language: String,
-    onText: (String) -> Unit, onStatus: (String) -> Unit, onListening: (Boolean) -> Unit,
-    onRecognizer: (SpeechRecognizer) -> Unit
+    context: android.content.Context,
+    mode: String,
+    language: String,
+    previous: SpeechRecognizer?,
+    onRecognizer: (SpeechRecognizer) -> Unit,
+    onText: (String) -> Unit,
+    onStatus: (String) -> Unit,
+    onListening: (Boolean) -> Unit
 ) {
-    if (!SpeechRecognizer.isRecognitionAvailable(context)) { onStatus("Speech recognition is unavailable on this device"); return }
-    val sr = SpeechRecognizer.createSpeechRecognizer(context)
+    if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+        onStatus("No speech service found. Install or enable Speech Services by Google.")
+        return
+    }
+
+    // Release any previous session before creating another one.
+    previous?.cancel()
+    previous?.destroy()
+
+    val sr = try {
+        if (mode == "Offline" && android.os.Build.VERSION.SDK_INT >= 31 &&
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
+            SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+        } else {
+            SpeechRecognizer.createSpeechRecognizer(context)
+        }
+    } catch (e: Exception) {
+        onStatus("Could not start speech service. Check your speech recognition app.")
+        return
+    }
     onRecognizer(sr)
+
     sr.setRecognitionListener(object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) { onStatus("Listening… speak now"); onListening(true) }
         override fun onBeginningOfSpeech() {}
         override fun onRmsChanged(rmsdB: Float) {}
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEndOfSpeech() { onListening(false); onStatus("Processing…") }
-        override fun onError(error: Int) { onListening(false); onStatus("Could not recognize speech (error $error). Try again.") }
+        override fun onError(error: Int) {
+            onListening(false)
+            val message = when (error) {
+                SpeechRecognizer.ERROR_CLIENT -> "Speech service client error. Close other voice apps, then try again. If it repeats, update/enable Speech Services by Google."
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is missing. Allow microphone access in Settings."
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network problem. Check internet or choose Offline with a downloaded speech pack."
+                SpeechRecognizer.ERROR_NO_MATCH -> "No speech detected clearly. Move closer to the mic and try again."
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech service is busy. Wait a moment and try again."
+                SpeechRecognizer.ERROR_SERVER -> "Speech service server error. Please try again."
+                else -> "Speech recognition failed (error $error). Please try again."
+            }
+            onStatus(message)
+        }
         override fun onResults(results: Bundle?) {
             val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
             if (!text.isNullOrBlank()) onText(text)
-            onListening(false); onStatus(if (text.isNullOrBlank()) "No speech detected" else "Transcription complete")
+            onListening(false)
+            onStatus(if (text.isNullOrBlank()) "No speech detected. Try speaking a little louder." else "Transcription complete")
         }
         override fun onPartialResults(partialResults: Bundle?) {}
         override fun onEvent(eventType: Int, params: Bundle?) {}
     })
+
+    val locale = when (language) {
+        "English" -> "en-IN"
+        else -> "hi-IN"
+    }
     val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-        putExtra(RecognizerIntent.EXTRA_LANGUAGE, when (language) { "English" -> "en-IN"; "Hinglish" -> "hi-IN"; else -> "hi-IN" })
-        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, if (language == "English") "en-IN" else "hi-IN")
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale)
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, locale)
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, mode == "Offline")
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
     }
-    sr.startListening(intent)
+    try {
+        sr.startListening(intent)
+        onStatus("Starting microphone…")
+    } catch (e: Exception) {
+        onListening(false)
+        onStatus("Could not start listening. Restart the app and check microphone permission.")
+    }
 }
